@@ -1,0 +1,15 @@
+{
+  "buildCommand": "npm run build",
+  "outputDirectory": "build",
+  "framework": "docusaurus",
+  "trailingSlash": false,
+  "rewrites": [
+    {
+      "source": "^/((?!asset|static|favicon\\.ico|sitemap\\.xml|robots\\.txt|manifest\\.json).*)$",
+      "destination": "/index.html"
+    }
+  ],
+  "env": {
+    "REACT_APP_CHATBOT_BACKEND_URL": "$CHATBOT_BACKEND_URL"
+  }
+}
