@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
+import useDocusaurusContext from '@docusaurus/useDocusaurusContext';
 import styles from './chatbot.module.css';
 
 interface Message {
@@ -15,9 +16,20 @@ interface Message {
 }
 
 const Chatbot: React.FC = () => {
+  const { siteConfig } = useDocusaurusContext();
+  const chatbotBackendUrl = (siteConfig.customFields as any)?.REACT_APP_RAG_BACKEND_URL || 'https://rubab12345678-rag-chatbot.hf.space/';
+
+  // Log backend URL once for debugging (safe, no secrets exposed)
+  React.useEffect(() => {
+    console.log("Chatbot backend URL configured:", chatbotBackendUrl);
+  }, [chatbotBackendUrl]);
+
   // Log only once when the component mounts
   React.useEffect(() => {
     console.log("Chatbot mounted ONCE");
+    // Reset session ID when component mounts to start a new session
+    const newSessionId = 'session-' + Date.now().toString();
+    sessionStorage.setItem('session_id', newSessionId);
   }, []);
 
   // Error logging for debugging
@@ -70,22 +82,36 @@ const Chatbot: React.FC = () => {
     setIsLoading(true);
 
     try {
-      // Use hardcoded backend URL for Docusaurus compatibility
-      // In production, this should match your backend deployment
-      const backendUrl = 'http://localhost:8000';
+      // Generate a user ID and session ID for tracking
+      // Store user ID in session storage to maintain consistency across sessions
+      const userId = sessionStorage.getItem('user_id') || 'user-' + Date.now().toString();
+      if (!sessionStorage.getItem('user_id')) {
+        sessionStorage.setItem('user_id', userId);
+      }
 
-      console.log('Making request to:', `${backendUrl}/api/chat`);
-      console.log('Request body:', { message: inputValue, session_id: 'session-' + Date.now() });
+      // Generate a session ID for this chat session
+      const sessionId = sessionStorage.getItem('session_id') || 'session-' + Date.now().toString();
+      if (!sessionStorage.getItem('session_id')) {
+        sessionStorage.setItem('session_id', sessionId);
+      }
+
+      console.log('Making request to:', `${chatbotBackendUrl}/api/chat`);
+      console.log('Request body:', {
+        message: inputValue,
+        session_id: sessionId,
+        user_id: userId
+      });
 
       // Call the backend API
-      const response = await fetch(`${backendUrl}/api/chat`, {
+      const response = await fetch(`${chatbotBackendUrl}/api/chat`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
           message: inputValue,
-          session_id: 'session-' + Date.now(),
+          session_id: sessionId,
+          user_id: userId,
         }),
       });
 
@@ -95,7 +121,28 @@ const Chatbot: React.FC = () => {
       if (!response.ok) {
         const errorText = await response.text();
         console.error('API request failed with status:', response.status, 'and body:', errorText);
-        throw new Error(`API request failed with status ${response.status}: ${errorText}`);
+        // Try to parse error as JSON if possible
+        let parsedError = errorText;
+        try {
+          const errorJson = JSON.parse(errorText);
+          parsedError = errorJson.detail || errorJson.message || errorText;
+        } catch (e) {
+          // If not JSON, use the text as is
+          parsedError = errorText;
+        }
+
+        // Create a more descriptive error message based on the status code
+        let errorMessage = 'Sorry, I encountered an error processing your request. ';
+        if (response.status === 404) {
+          errorMessage += `The API endpoint was not found. Please check if the backend service is running and the URL is correct. Details: ${parsedError}`;
+        } else if (response.status === 429) {
+          errorMessage += 'Too many requests. Please wait a moment and try again.';
+        } else if (response.status >= 500) {
+          errorMessage += 'The server is experiencing issues. Please try again later.';
+        } else {
+          errorMessage += `Error: ${parsedError}`;
+        }
+        throw new Error(errorMessage);
       }
 
       const data = await response.json();
@@ -116,7 +163,7 @@ const Chatbot: React.FC = () => {
 
       const errorMessage: Message = {
         id: Date.now().toString(),
-        content: 'Sorry, I encountered an error processing your request. Please try again.',
+        content: error instanceof Error ? error.message : 'Sorry, I encountered an error processing your request. Please try again.',
         role: 'assistant',
         timestamp: new Date(),
       };

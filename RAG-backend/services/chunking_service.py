@@ -251,8 +251,23 @@ class DocumentChunker:
         Search for relevant chunks based on query using SentenceTransformer
         """
         try:
+            logger.info(f"Starting search for query: '{query[:50]}...' in collection: {self.collection_name}")
+
+            # Check if collection exists first to avoid the "not found" error
+            try:
+                collection_info = self.qdrant_client.get_collection(collection_name=self.collection_name)
+                logger.info(f"Collection exists: '{self.collection_name}' with {collection_info.points_count} points")
+
+                if collection_info.points_count == 0:
+                    logger.warning(f"Collection '{self.collection_name}' exists but is empty")
+                    return []
+            except Exception as collection_error:
+                logger.error(f"Collection '{self.collection_name}' does not exist: {collection_error}")
+                return []
+
             # Generate embedding for query using SentenceTransformer
             query_embedding = self.model.encode([query]).tolist()[0]
+            logger.info(f"Query embedding generated with size: {len(query_embedding)}")
 
             # Search in Qdrant
             search_results = self.qdrant_client.search(
@@ -261,22 +276,34 @@ class DocumentChunker:
                 limit=limit
             )
 
+            logger.info(f"Qdrant search returned {len(search_results)} results")
+
             # Format results
             results = []
             for hit in search_results:
+                # Validate that the payload contains required fields
+                content = hit.payload.get("content", "")
+                chapter_id = hit.payload.get("chapter_id", "")
+
+                # Log details about each result
+                logger.info(f"Found result - ID: {hit.id}, Score: {hit.score}, Chapter: {chapter_id}, Content length: {len(content)}")
+
                 results.append({
                     "id": hit.id,
-                    "content": hit.payload.get("content", ""),
-                    "chapter_id": hit.payload.get("chapter_id", ""),
+                    "content": content,
+                    "chapter_id": chapter_id,
                     "module_id": hit.payload.get("module_id", ""),
                     "relevance_score": hit.score,
                     "chunk_index": hit.payload.get("chunk_index", 0)
                 })
 
+            logger.info(f"Successfully formatted {len(results)} search results")
             return results
 
         except Exception as e:
             logger.error(f"Search failed: {e}")
+            import traceback
+            logger.error(f"Search traceback: {traceback.format_exc()}")
             return []
 
 

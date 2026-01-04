@@ -76,35 +76,52 @@ async def startup_event():
     """
     1. Connect to Qdrant Cloud
     2. Ensure `textbook_chunks` collection exists
-    3. Ingest textbook data if needed
+    3. Ingest textbook data from docs/chapters/
     """
-    logger.info("Application startup initiated")
+    logger.info("=== Application startup initiated ===")
+    logger.info("Starting Qdrant connection and textbook content ingestion...")
 
     try:
         # ✅ STEP 1: Ensure Qdrant collection exists
-        logger.info("Ensuring Qdrant collection exists...")
+        logger.info("Step 1: Connecting to Qdrant Cloud and creating collection...")
         try:
             qdrant_config.create_collection()
-            logger.info("Qdrant collection ready")
+            logger.info("✅ Qdrant collection ready")
         except Exception as e:
-            if "already exists" in str(e):
-                logger.info("Qdrant collection already exists")
-            else:
-                raise e
+            logger.error(f"❌ Qdrant collection creation failed: {e}")
+            raise e
 
-        # ✅ STEP 2: Ingest textbook content (only if needed)
-        logger.info("Checking if textbook content needs to be ingested...")
+        # ✅ STEP 2: Ingest textbook content (CRITICAL STEP)
+        logger.info("Step 2: Starting textbook content ingestion...")
         try:
             initialize_textbook_content()
-            logger.info("Textbook content ingestion completed")
-        except Exception as e:
-            if "already exists" in str(e):
-                logger.info("Textbook content already exists in collection")
+            logger.info("✅ Textbook content ingestion completed successfully!")
+
+            # Verify that content was actually ingested
+            collection_info = qdrant_config.get_collection_info()
+            if collection_info:
+                logger.info(f"📊 Collection verification: {collection_info['vectors_count']} vectors in '{collection_info['name']}' collection")
+                if collection_info['vectors_count'] == 0:
+                    logger.warning("⚠️ WARNING: Collection exists but has 0 vectors - ingestion may have failed silently")
+                else:
+                    logger.info(f"🎉 SUCCESS: {collection_info['vectors_count']} textbook chunks are available for RAG!")
             else:
-                logger.warning(f"Ingestion issue (may be expected): {e}")
+                logger.error("❌ Could not verify collection status after ingestion")
+
+        except Exception as e:
+            logger.error(f"❌ Textbook content ingestion failed: {e}")
+            import traceback
+            logger.error(f"Full traceback: {traceback.format_exc()}")
+            # Don't raise the exception here as we want the app to start anyway
+            logger.warning("⚠️ Continuing startup despite ingestion failure - API will respond with fallbacks")
+
+        logger.info("✅ Application startup completed successfully!")
 
     except Exception as e:
-        logger.error(f"Startup failed: {e}")
+        logger.error(f"💥 CRITICAL: Startup failed completely: {e}")
+        import traceback
+        logger.error(f"Full traceback: {traceback.format_exc()}")
+        raise e
 
 # -----------------------------
 # HEALTH CHECK

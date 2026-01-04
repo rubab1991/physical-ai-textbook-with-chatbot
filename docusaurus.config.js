@@ -16,6 +16,11 @@ module.exports = {
   themes: [
     // ... other themes
   ],
+  // Custom fields for application configuration
+  customFields: {
+    // Backend API configuration - using environment variable or default for development
+    REACT_APP_RAG_BACKEND_URL: process.env.REACT_APP_RAG_BACKEND_URL || 'https://rubab12345678-rag-chatbot.hf.space',
+  },
   plugins: [
     // Custom root component for translation context
     function(context, options) {

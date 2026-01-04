@@ -81,12 +81,31 @@ async def chat_endpoint(request: ChatRequest):
         chunker = get_chunker()
         logger.info(f"Chunker service initialized for collection: {collection_name}")
 
-        # Get collection info for debugging
+        # Get collection info for debugging - this is CRITICAL to verify collection exists
         try:
             collection_info = qdrant_client.get_collection(collection_name=collection_name)
-            logger.info(f"Qdrant collection count on startup: {collection_info.points_count} points in '{collection_name}'")
+            logger.info(f"Qdrant collection exists: '{collection_name}' with {collection_info.points_count} points")
+            logger.info(f"Vector size: {collection_info.config.params.vectors.size}, Distance: {collection_info.config.params.vectors.distance}")
+
+            # Only proceed with search if collection has content
+            if collection_info.points_count == 0:
+                logger.warning(f"Collection '{collection_name}' exists but has 0 points - no textbook content ingested")
+                return ChatResponse(
+                    response="The knowledge base is set up but no textbook content has been ingested yet. Please check the ingestion process.",
+                    session_id=session_id,
+                    sources=[],
+                    confidence=0.0
+                )
         except Exception as e:
-            logger.error(f"Could not get collection info: {e}")
+            logger.error(f"CRITICAL: Could not get collection info for '{collection_name}': {e}")
+            logger.error("This indicates the collection might not exist or credentials are incorrect")
+            # Return a specific error message for collection issues
+            return ChatResponse(
+                response=f"Error accessing the knowledge base: Collection '{collection_name}' not accessible. Please check Qdrant configuration. Error: {str(e)}",
+                session_id=session_id,
+                sources=[],
+                confidence=0.0
+            )
 
         # Encode the question using SentenceTransformer
         logger.info("Encoding query with SentenceTransformer...")
@@ -97,36 +116,60 @@ async def chat_endpoint(request: ChatRequest):
         logger.info("Searching for relevant chunks in Qdrant...")
         search_results = chunker.search_chunks(request.message, limit=5)
 
-        # Log number of vectors returned per search query
-        logger.info(f"Number of vectors returned per search query: {len(search_results)}")
+        # CRITICAL DEBUG LOGGING for each stage
+        logger.info(f"DEBUG: Query embedding vector size: {len(query_embedding)}")
+        logger.info(f"DEBUG: Search returned {len(search_results)} results")
+
         if search_results:
+            logger.info(f"SUCCESS: Found {len(search_results)} relevant chunks")
             for i, result in enumerate(search_results):
                 logger.info(f"Chunk {i+1} - ID: {result['id']}, Chapter: {result['chapter_id']}, Relevance Score: {result['relevance_score']:.4f}")
                 logger.info(f"Chunk {i+1} content preview: {result['content'][:100]}...")
 
                 # Log payload keys of retrieved points
-                # In the chunker service, the result should have content, chapter_id, etc. as dictionary keys
                 logger.info(f"Chunk {i+1} available keys: {list(result.keys()) if isinstance(result, dict) else 'N/A'}")
+
+                # Validate that required fields exist
+                required_fields = ['content', 'chapter_id', 'relevance_score']
+                missing_fields = [field for field in required_fields if field not in result]
+                if missing_fields:
+                    logger.error(f"CRITICAL: Missing required fields in search result: {missing_fields}")
+                    # This indicates a data structure issue in the chunker service
+                    return ChatResponse(
+                        response=f"Error processing search results: Missing required fields {missing_fields}",
+                        session_id=session_id,
+                        sources=[],
+                        confidence=0.0
+                    )
         else:
-            logger.warning("No relevant chunks found in Qdrant collection")
-            # Debug: let's see if there are any points in the collection at all
+            logger.warning("WARNING: No relevant chunks found in Qdrant collection")
+            # Additional debugging: check if collection is empty or if search failed
             try:
-                all_points = qdrant_client.scroll(
+                # Count total points in collection
+                scroll_result = qdrant_client.scroll(
                     collection_name=collection_name,
-                    limit=5
+                    limit=1  # Just check if any points exist
                 )
-                points_list, next_page = all_points
-                logger.info(f"Sample points in collection: {len(points_list) if points_list else 0}")
-                if points_list:
-                    sample_point = points_list[0]
-                    logger.info(f"Sample point ID: {sample_point.id}")
-                    if hasattr(sample_point, 'payload'):
-                        logger.info(f"Sample point payload keys: {list(sample_point.payload.keys()) if hasattr(sample_point, 'payload') else 'N/A'}")
-                        logger.info(f"Sample content: {str(sample_point.payload.get('content', 'N/A'))[:100]}...")
-                    else:
-                        logger.info(f"Sample point structure: {type(sample_point)}")
+                points_list, _ = scroll_result
+                total_points = len(points_list)
+
+                logger.info(f"DEBUG: Collection '{collection_name}' has {total_points} total points")
+
+                if total_points == 0:
+                    logger.error("CRITICAL: Collection is completely empty - no textbook content was ingested")
+                    return ChatResponse(
+                        response="Error: The knowledge base is empty. No textbook content was found in the database.",
+                        session_id=session_id,
+                        sources=[],
+                        confidence=0.0
+                    )
+                else:
+                    # Collection has content but search returned nothing - likely a query matching issue
+                    logger.warning("Collection has content but search returned no matches - this may be a query embedding or similarity issue")
+                    # Still return the fallback but with more informative message
             except Exception as e:
-                logger.error(f"Could not fetch sample points for debugging: {e}")
+                logger.error(f"DEBUG: Could not verify collection contents: {e}")
+                # Continue with fallback response
 
         # If no relevant chunks found, return a polite fallback message
         if not search_results:
@@ -144,6 +187,11 @@ async def chat_endpoint(request: ChatRequest):
         sources = []
 
         for result in search_results:
+            # Validate that the chunk has content before adding it
+            if not result.get("content") or len(result["content"].strip()) == 0:
+                logger.warning(f"WARNING: Chunk {result.get('id', 'unknown')} has empty content, skipping")
+                continue
+
             context_parts.append(result["content"])
             logger.debug(f"Added chunk content (length: {len(result['content'])}) to context")
 
@@ -156,12 +204,22 @@ async def chat_endpoint(request: ChatRequest):
             sources.append(chunk_metadata)
             logger.debug(f"Added source metadata for chapter: {result['chapter_id']}")
 
+        # Verify that we have content to work with
+        if not context_parts:
+            logger.error("CRITICAL: All retrieved chunks had empty content - this indicates a data corruption issue")
+            return ChatResponse(
+                response="Error: Retrieved chunks have no content to process. Please check the knowledge base integrity.",
+                session_id=session_id,
+                sources=[],
+                confidence=0.0
+            )
+
         # Create context for the LLM
         context = "\n\n".join(context_parts)
-        logger.info(f"Context constructed with total length: {len(context)} characters")
+        logger.info(f"Context constructed with total length: {len(context)} characters from {len(context_parts)} chunks")
         logger.debug(f"Full context preview: {context[:500]}...")
 
-        # Prepare the prompt for the OpenRouter LLM model
+        # Prepare the prompt for the OpenRouter LLM model - ALWAYS inject context when chunks are found
         system_prompt = """You are an AI assistant for the Physical AI & Humanoid Robotics textbook.
         Answer questions based on the provided textbook content.
         Be accurate, concise, and cite the relevant chapters when possible.
@@ -180,6 +238,7 @@ async def chat_endpoint(request: ChatRequest):
         avg_relevance = sum(src.relevance_score for src in sources) / len(sources) if sources else 0.0
         confidence = min(avg_relevance, 1.0)  # Cap at 1.0
         logger.info(f"Calculated confidence score: {confidence:.4f}")
+        logger.info(f"Number of sources used: {len(sources)} with avg relevance: {avg_relevance:.4f}")
 
         # Send the user question and context to the OpenRouter LLM model
         if openrouter_api_key:
@@ -260,9 +319,15 @@ async def chat_endpoint(request: ChatRequest):
         import traceback
         logger.error(f"Full traceback: {traceback.format_exc()}")
 
-        # Return a safe fallback response
+        # Return a safe fallback response with diagnostic information
+        error_msg = f"Error processing your request: {str(e)}"
+        if "Qdrant" in str(e) or "qdrant" in str(e):
+            error_msg += " (This may indicate an issue with the vector database connection or configuration)"
+        elif "embedding" in str(e) or "SentenceTransformer" in str(e):
+            error_msg += " (This may indicate an issue with the embedding model or query processing)"
+
         return ChatResponse(
-            response="I encountered an issue processing your request. Please try again or ask about a different topic related to the textbook content.",
+            response=error_msg,
             session_id=session_id,
             sources=[],
             confidence=0.0

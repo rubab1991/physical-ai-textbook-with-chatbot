@@ -5,9 +5,6 @@ This script loads textbook content from local files and populates the Qdrant col
 import os
 import logging
 from pathlib import Path
-from qdrant_client import QdrantClient
-from qdrant_client.http import models
-from qdrant_client.http.models import Distance, VectorParams
 from config.qdrant_config import qdrant_config
 from services.chunking_service import get_chunker_service
 
@@ -17,121 +14,97 @@ def initialize_textbook_content():
     """
     Initialize the Qdrant collection with textbook content from local files
     """
-    logger.info("Starting textbook content initialization...")
+    logger.info("=== Starting textbook content initialization ===")
+    logger.info(f"Current working directory: {Path.cwd()}")
+    logger.info(f"Script location: {Path(__file__)}")
+    logger.info(f"Environment variables: QDRANT_URL exists={bool(os.getenv('QDRANT_URL'))}, QDRANT_API_KEY exists={bool(os.getenv('QDRANT_API_KEY'))}")
 
     try:
         # Get Qdrant client and collection name
         qdrant_client = qdrant_config.get_client()
         collection_name = qdrant_config.get_collection_name()
 
-        # Check if collection exists
-        collection_exists = False
-        try:
-            collection_info = qdrant_client.get_collection(collection_name=collection_name)
-            logger.info(f"Collection existence check: '{collection_name}' found with {collection_info.points_count} points.")
-            current_point_count = collection_info.points_count
-            collection_exists = True
-        except Exception as e:
-            logger.info(f"Collection existence check: '{collection_name}' not found. Error: {str(e)}")
-            current_point_count = 0
-            collection_exists = False
+        logger.info(f"Using Qdrant collection: {collection_name}")
 
         # Create collection if it doesn't exist
-        if not collection_exists:
-            logger.info(f"Creating collection '{collection_name}'...")
-            qdrant_client.create_collection(
-                collection_name=collection_name,
-                vectors_config=VectorParams(
-                    size=384,  # Default for sentence-transformers/all-MiniLM-L6-v2
-                    distance=Distance.COSINE
-                )
-            )
+        qdrant_config.create_collection()
 
-            # Create payload index for chapter_id to improve filtering
-            qdrant_client.create_payload_index(
-                collection_name=collection_name,
-                field_name="chapter_id",
-                field_schema=models.PayloadSchemaType.KEYWORD
-            )
+        # Define the textbook content directory with multiple fallback paths for Hugging Face Spaces
+        script_dir = Path(__file__).parent
+        possible_paths = [
+            script_dir / ".." / "docs" / "chapters",  # RAG-backend/../docs/chapters
+            Path("docs") / "chapters",  # Relative to current working directory
+            Path.cwd() / "docs" / "chapters",  # Current working directory
+            Path("..") / "docs" / "chapters",  # One level up from current directory
+            script_dir.parent / "docs" / "chapters",  # Parent of RAG-backend directory
+        ]
 
-            # Create payload index for module_id to improve filtering
-            qdrant_client.create_payload_index(
-                collection_name=collection_name,
-                field_name="module_id",
-                field_schema=models.PayloadSchemaType.KEYWORD
-            )
-
-            logger.info(f"Created collection '{collection_name}' with vector size 384 and indexes")
-        else:
-            logger.info(f"Collection '{collection_name}' already exists with {current_point_count} points.")
-
-            # Check if indexes exist and create them if they don't
-            try:
-                # Try to create indexes - ignore if they already exist
-                try:
-                    qdrant_client.create_payload_index(
-                        collection_name=collection_name,
-                        field_name="chapter_id",
-                        field_schema=models.PayloadSchemaType.KEYWORD
-                    )
-                    logger.info("Created chapter_id index")
-                except:
-                    logger.info("chapter_id index already exists")
-
-                try:
-                    qdrant_client.create_payload_index(
-                        collection_name=collection_name,
-                        field_name="module_id",
-                        field_schema=models.PayloadSchemaType.KEYWORD
-                    )
-                    logger.info("Created module_id index")
-                except:
-                    logger.info("module_id index already exists")
-            except Exception as idx_error:
-                logger.warning(f"Could not create indexes: {idx_error}")
-
-        # Define the textbook content directory
-        textbook_directory = Path(__file__).parent  # This should be the RAG-backend directory
-        chapters_dir = textbook_directory / ".." / "docs" / "chapters"
-
-        if not chapters_dir.exists():
-            logger.error(f"Textbook content directory does not exist: {chapters_dir}")
-            # Try alternative path - maybe it's in a data directory
-            data_dir = textbook_directory / ".." / ".." / "data"
-            if data_dir.exists():
-                chapters_dir = data_dir / "chapters"
+        chapters_dir = None
+        for path in possible_paths:
+            resolved_path = path.resolve()
+            if resolved_path.exists():
+                chapters_dir = resolved_path
+                logger.info(f"✅ Found chapters directory at: {resolved_path}")
+                break
             else:
-                # Last attempt - maybe it's in the parent directory
-                alt_dir = textbook_directory / ".." / "docs" / "chapters"
-                if alt_dir.exists():
-                    chapters_dir = alt_dir
-                else:
-                    logger.error("No textbook content directory found. Looking for 'docs/chapters' or 'data/chapters'")
-                    # Even if no content is found, ensure the collection exists
-                    logger.info("Proceeding with empty collection - collection exists and is ready for use")
-                    return
+                logger.debug(f"❌ Path does not exist: {resolved_path}")
 
-        logger.info(f"Loading textbook content from: {chapters_dir}")
+        if chapters_dir is None:
+            logger.error("❌ No textbook content directory found in any expected location")
+            logger.error("Expected locations: " + ", ".join(str(p.resolve()) for p in possible_paths))
 
-        # Process each chapter file
-        chapter_files = list(chapters_dir.glob("*.md"))
-        if not chapter_files:
-            logger.warning(f"No markdown files found in {chapters_dir}")
+            # Check what directories DO exist for debugging
+            current_dir = Path.cwd()
+            logger.info(f"🔍 Current directory contents: {list(current_dir.iterdir())}")
+            parent_dir = current_dir.parent
+            logger.info(f"🔍 Parent directory contents: {list(parent_dir.iterdir())}")
+
             # Even if no content is found, ensure the collection exists
-            logger.info("Proceeding with empty collection - collection exists and is ready for use")
+            logger.warning("⚠️ Proceeding with empty collection - no content found to ingest")
             return
 
-        total_chunks = 0
+        # List all markdown files in the directory
+        logger.info(f"🔍 Looking for markdown files in: {chapters_dir}")
+        chapter_files = list(chapters_dir.glob("*.md"))
+
+        if not chapter_files:
+            logger.warning(f"⚠️ No markdown files found in {chapters_dir}")
+            logger.info(f"📁 Directory contents: {list(chapters_dir.iterdir())}")
+
+            # Check for other file types that might indicate the directory exists but has wrong extension
+            all_files = list(chapters_dir.iterdir())
+            if all_files:
+                logger.info(f"📁 All files in directory: {[f.name for f in all_files]}")
+            else:
+                logger.warning("📁 Directory is empty")
+
+            # Even if no content is found, ensure the collection exists
+            logger.warning("⚠️ Proceeding with empty collection - no markdown files found")
+            return
+
+        logger.info(f"✅ Found {len(chapter_files)} markdown files to process")
+
+        # Log which files will be processed
         for chapter_file in chapter_files:
-            logger.info(f"Processing chapter: {chapter_file.name}")
+            logger.info(f"📖 Will process: {chapter_file.name} (size: {chapter_file.stat().st_size} bytes)")
+
+        total_chunks = 0
+
+        # Process each chapter file
+        for chapter_file in chapter_files:
+            logger.info(f"🔄 Processing chapter: {chapter_file.name}")
 
             try:
                 # Read chapter content
+                logger.debug(f"Reading content from: {chapter_file}")
                 with open(chapter_file, 'r', encoding='utf-8') as f:
                     content = f.read()
 
+                logger.debug(f"Content length: {len(content)} characters")
+
                 # Extract chapter ID from filename
                 chapter_id = chapter_file.stem  # Remove .md extension
+                logger.debug(f"Chapter ID: {chapter_id}")
 
                 # Determine module based on chapter name
                 if "introduction" in chapter_id.lower():
@@ -149,28 +122,47 @@ def initialize_textbook_content():
                 else:
                     module_id = "module-unknown"
 
+                logger.debug(f"Module ID: {module_id}")
+
                 # Get the chunker service
+                logger.debug("Getting chunker service...")
                 chunker_service = get_chunker_service(qdrant_client, collection_name)
 
                 # Chunk the document
+                logger.debug("Chunking document...")
                 chunks = chunker_service.chunk_document(content, chapter_id, module_id)
 
+                logger.info(f"Chunked into {len(chunks)} chunks")
+
                 # Store in Qdrant
+                logger.debug("Storing chunks in Qdrant...")
                 chunker_service.store_chunks(chunks)
 
                 chunk_count = len(chunks)
                 total_chunks += chunk_count
-                logger.info(f"Successfully processed {chunk_count} chunks for chapter {chapter_id}")
+                logger.info(f"✅ Successfully processed {chunk_count} chunks for chapter {chapter_id}")
 
             except Exception as e:
-                logger.error(f"Failed to process chapter {chapter_file.name}: {e}")
+                logger.error(f"❌ Failed to process chapter {chapter_file.name}: {e}")
+                import traceback
+                logger.error(f"Full traceback: {traceback.format_exc()}")
                 continue
 
-        logger.info(f"Inserted {total_chunks} chunks into Qdrant collection '{collection_name}'")
-        logger.info("Textbook content initialization completed successfully!")
+        # Verify the ingestion by checking collection info
+        collection_info = qdrant_config.get_collection_info()
+        if collection_info:
+            logger.info(f"📊 Final collection status: {collection_info['vectors_count']} vectors in collection")
+            logger.info(f"📊 Total chunks ingested: {total_chunks}")
+        else:
+            logger.warning("⚠️ Could not verify collection status after ingestion")
+
+        logger.info("🎉 Textbook content initialization completed successfully!")
+        logger.info("=== Ingestion pipeline finished ===")
 
     except Exception as e:
-        logger.error(f"Failed to initialize textbook content: {e}")
+        logger.error(f"❌ Failed to initialize textbook content: {e}")
+        import traceback
+        logger.error(f"Full traceback: {traceback.format_exc()}")
         raise
 
 if __name__ == "__main__":
